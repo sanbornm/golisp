@@ -1,0 +1,269 @@
+// cmd/genstdlib generates pkg/interop/stdlib_gen.go by introspecting Go stdlib packages.
+//
+// Usage: go run ./cmd/genstdlib > pkg/interop/stdlib_gen.go
+package main
+
+import (
+	"fmt"
+	"go/constant"
+	"go/importer"
+	"go/types"
+	"math"
+	"os"
+	"sort"
+	"strings"
+)
+
+// packages lists every stdlib import path we want to expose.
+var packages = []string{
+	// Already registered
+	"fmt",
+	"strings",
+	"strconv",
+	"math",
+	"os",
+	"time",
+	"sort",
+	"regexp",
+	"io",
+	"bytes",
+	"encoding/json",
+	"net/http",
+	"net/url",
+	"path/filepath",
+	"log",
+	"sync",
+
+	// New additions
+	"bufio",
+	"errors",
+	"math/rand",
+	"crypto/rand",
+	"crypto/md5",
+	"crypto/sha256",
+	"crypto/sha1",
+	"crypto/sha512",
+	"crypto/hmac",
+	"encoding/base64",
+	"encoding/hex",
+	"encoding/csv",
+	"encoding/xml",
+	"encoding/binary",
+	"encoding/pem",
+	"os/exec",
+	"os/signal",
+	"path",
+	"runtime",
+	"runtime/debug",
+	"unicode",
+	"unicode/utf8",
+	"html",
+	"html/template",
+	"text/template",
+	"compress/gzip",
+	"compress/zlib",
+	"archive/zip",
+	"archive/tar",
+	"container/list",
+	"container/ring",
+	"hash/crc32",
+	"hash/fnv",
+	"net",
+	"net/mail",
+	"context",
+	"slices",
+	"maps",
+	"math/big",
+	"flag",
+	"image",
+	"image/color",
+	"image/png",
+	"image/jpeg",
+	"mime",
+}
+
+// aliasOverrides maps import paths whose default short name would collide.
+var aliasOverrides = map[string]string{
+	"crypto/rand":   "crand",
+	"text/template": "ttemplate",
+}
+
+// funcIdent returns the identifier suffix for a generated registration function.
+// e.g. "encoding/json" -> "encoding_json"
+func funcIdent(importPath string) string {
+	return strings.ReplaceAll(importPath, "/", "_")
+}
+
+// prefix returns the Lisp-visible prefix for a package.
+// e.g. "encoding/json" -> "json", "crypto/rand" -> "crand"
+func prefix(importPath string) string {
+	if alias, ok := aliasOverrides[importPath]; ok {
+		return alias
+	}
+	parts := strings.Split(importPath, "/")
+	return parts[len(parts)-1]
+}
+
+type exportedItem struct {
+	name       string
+	kind       string // "func", "const", "var"
+	constType  string // for typed constants: "int", "float64", "string", "bool"
+	constValue string // string representation of constant value
+}
+
+func main() {
+	imp := importer.Default()
+
+	type pkgResult struct {
+		importPath string
+		prefix     string
+		items      []exportedItem
+	}
+
+	var results []pkgResult
+	var failed []string
+
+	for _, importPath := range packages {
+		pkg, err := imp.Import(importPath)
+		if err != nil {
+			failed = append(failed, importPath)
+			fmt.Fprintf(os.Stderr, "warning: cannot import %s: %v\n", importPath, err)
+			continue
+		}
+
+		scope := pkg.Scope()
+		var items []exportedItem
+		for _, name := range scope.Names() {
+			obj := scope.Lookup(name)
+			if !obj.Exported() {
+				continue
+			}
+
+			switch o := obj.(type) {
+			case *types.Func:
+				// Skip generic functions (those with type parameters)
+				sig := o.Type().(*types.Signature)
+				if sig.TypeParams() != nil && sig.TypeParams().Len() > 0 {
+					continue
+				}
+				items = append(items, exportedItem{name: name, kind: "func"})
+
+			case *types.Const:
+				basic, ok := o.Type().(*types.Basic)
+				if !ok {
+					// Try underlying type for named constants
+					underlying := o.Type().Underlying()
+					basic, ok = underlying.(*types.Basic)
+					if !ok {
+						continue
+					}
+				}
+				item := exportedItem{name: name, kind: "const"}
+				switch {
+				case basic.Info()&types.IsInteger != 0:
+					// Skip constants that overflow int64
+					if v, ok := constant.Int64Val(o.Val()); ok {
+						_ = v
+					} else {
+						continue
+					}
+					// Also skip very large unsigned values
+					if val, ok := constant.Uint64Val(o.Val()); ok && val > math.MaxInt64 {
+						continue
+					}
+					item.constType = "int"
+					item.constValue = o.Val().ExactString()
+				case basic.Info()&types.IsFloat != 0:
+					item.constType = "float64"
+					item.constValue = o.Val().String()
+				case basic.Info()&types.IsString != 0:
+					item.constType = "string"
+					item.constValue = o.Val().ExactString() // includes quotes
+				case basic.Info()&types.IsBoolean != 0:
+					item.constType = "bool"
+					item.constValue = o.Val().String()
+				default:
+					continue
+				}
+				items = append(items, item)
+
+			case *types.Var:
+				// Only include exported package-level vars
+				items = append(items, exportedItem{name: name, kind: "var"})
+			}
+		}
+
+		if len(items) > 0 {
+			sort.Slice(items, func(i, j int) bool { return items[i].name < items[j].name })
+			results = append(results, pkgResult{
+				importPath: importPath,
+				prefix:     prefix(importPath),
+				items:      items,
+			})
+		}
+	}
+
+	// Sort results by import path for deterministic output
+	sort.Slice(results, func(i, j int) bool { return results[i].importPath < results[j].importPath })
+
+	// --- Emit the generated file ---
+
+	fmt.Println("// Code generated by cmd/genstdlib; DO NOT EDIT.")
+	fmt.Println("package interop")
+	fmt.Println()
+
+	// Imports
+	fmt.Println("import (")
+	for _, r := range results {
+		p := prefix(r.importPath)
+		pkgName := r.importPath[strings.LastIndex(r.importPath, "/")+1:]
+		if p != pkgName {
+			fmt.Printf("\t%s %q\n", p, r.importPath)
+		} else {
+			fmt.Printf("\t%q\n", r.importPath)
+		}
+	}
+	fmt.Println()
+	fmt.Println("\t\"lispgo/pkg/types\"")
+	fmt.Println(")")
+
+	// init function
+	fmt.Println()
+	fmt.Println("func init() {")
+	for _, r := range results {
+		fmt.Printf("\tRegisterPackage(%q, %q, register_%s)\n", r.importPath, r.prefix, funcIdent(r.importPath))
+	}
+	fmt.Println("}")
+
+	// Per-package registration functions
+	for _, r := range results {
+		fmt.Println()
+		fmt.Printf("func register_%s() {\n", funcIdent(r.importPath))
+		for _, item := range r.items {
+			qualName := fmt.Sprintf("%s/%s", r.prefix, item.name)
+			switch item.kind {
+			case "func":
+				fmt.Printf("\tRegisterFunc(%q, %s.%s)\n", qualName, r.prefix, item.name)
+			case "const":
+				switch item.constType {
+				case "int":
+					fmt.Printf("\tRegisterConst(%q, types.Int{Val: int64(%s.%s)})\n", qualName, r.prefix, item.name)
+				case "float64":
+					fmt.Printf("\tRegisterConst(%q, types.Float{Val: float64(%s.%s)})\n", qualName, r.prefix, item.name)
+				case "string":
+					fmt.Printf("\tRegisterConst(%q, types.String{Val: string(%s.%s)})\n", qualName, r.prefix, item.name)
+				case "bool":
+					fmt.Printf("\tRegisterConst(%q, types.Bool{Val: bool(%s.%s)})\n", qualName, r.prefix, item.name)
+				}
+			case "var":
+				fmt.Printf("\tRegisterConst(%q, types.NewGoValue(%s.%s))\n", qualName, r.prefix, item.name)
+			}
+		}
+		fmt.Println("}")
+	}
+
+	if len(failed) > 0 {
+		fmt.Fprintf(os.Stderr, "\nFailed packages: %s\n", strings.Join(failed, ", "))
+		os.Exit(1)
+	}
+}

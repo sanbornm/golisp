@@ -4,8 +4,11 @@ import (
 	"fmt"
 	"reflect"
 
+	"lispgo/pkg/eval"
 	"lispgo/pkg/types"
 )
+
+var errorType = reflect.TypeOf((*error)(nil)).Elem()
 
 // LispToGo converts a Lisp value to a Go value suitable for reflection calls.
 func LispToGo(v types.Value, targetType reflect.Type) (reflect.Value, error) {
@@ -30,14 +33,21 @@ func LispToGo(v types.Value, targetType reflect.Type) (reflect.Value, error) {
 		return convertVector(val, targetType)
 	case *types.List:
 		return convertList(val, targetType)
-	case *types.GoValue:
-		rv := val.RVal
-		if targetType != nil && rv.Type().ConvertibleTo(targetType) {
-			return rv.Convert(targetType), nil
+	case *types.HashMap:
+		return convertHashMap(val, targetType)
+	case *types.Func:
+		if targetType != nil && targetType.Kind() == reflect.Func {
+			return makeFuncWrapper(val, targetType)
 		}
-		return rv, nil
+		return reflect.ValueOf(val), nil
+	case *types.LispFunc:
+		if targetType != nil && targetType.Kind() == reflect.Func {
+			return makeFuncWrapper(val, targetType)
+		}
+		return reflect.ValueOf(val), nil
+	case *types.GoValue:
+		return convertGoValue(val, targetType)
 	default:
-		// Try using the interface value directly
 		if targetType != nil && targetType.Kind() == reflect.Interface {
 			return reflect.ValueOf(v), nil
 		}
@@ -156,53 +166,204 @@ func convertList(list *types.List, targetType reflect.Type) (reflect.Value, erro
 	return reflect.Value{}, fmt.Errorf("cannot convert list to %s", targetType)
 }
 
+func convertHashMap(hm *types.HashMap, targetType reflect.Type) (reflect.Value, error) {
+	if targetType != nil && targetType.Kind() == reflect.Map {
+		m := reflect.MakeMap(targetType)
+		keyType := targetType.Key()
+		valType := targetType.Elem()
+		for i, k := range hm.Keys {
+			goKey, err := LispToGo(k, keyType)
+			if err != nil {
+				return reflect.Value{}, err
+			}
+			goVal, err := LispToGo(hm.Vals[i], valType)
+			if err != nil {
+				return reflect.Value{}, err
+			}
+			m.SetMapIndex(goKey, goVal)
+		}
+		return m, nil
+	}
+	// Default: convert to map[string]any
+	m := make(map[string]any)
+	for i, k := range hm.Keys {
+		var key string
+		if s, ok := k.(types.String); ok {
+			key = s.Val
+		} else if kw, ok := k.(types.Keyword); ok {
+			key = kw.Name
+		} else {
+			key = k.String()
+		}
+		goVal, err := LispToGo(hm.Vals[i], nil)
+		if err != nil {
+			return reflect.Value{}, err
+		}
+		m[key] = goVal.Interface()
+	}
+	return reflect.ValueOf(m), nil
+}
+
+func convertGoValue(val *types.GoValue, targetType reflect.Type) (reflect.Value, error) {
+	rv := val.RVal
+	if targetType == nil {
+		return rv, nil
+	}
+	// Exact type match
+	if rv.Type() == targetType {
+		return rv, nil
+	}
+	// Assignable (e.g., same underlying type)
+	if rv.Type().AssignableTo(targetType) {
+		return rv, nil
+	}
+	// Convertible (e.g., type conversions)
+	if rv.Type().ConvertibleTo(targetType) {
+		return rv.Convert(targetType), nil
+	}
+	// Interface satisfaction
+	if targetType.Kind() == reflect.Interface {
+		if rv.Type().Implements(targetType) {
+			return rv, nil
+		}
+		// Pointer to value might implement the interface
+		if rv.Kind() != reflect.Ptr && reflect.PointerTo(rv.Type()).Implements(targetType) {
+			ptr := reflect.New(rv.Type())
+			ptr.Elem().Set(rv)
+			return ptr, nil
+		}
+	}
+	// Auto-dereference: target is T, value is *T
+	if rv.Kind() == reflect.Ptr && !rv.IsNil() && rv.Elem().Type() == targetType {
+		return rv.Elem(), nil
+	}
+	// Auto-address: target is *T, value is T
+	if targetType.Kind() == reflect.Ptr && targetType.Elem() == rv.Type() {
+		ptr := reflect.New(rv.Type())
+		ptr.Elem().Set(rv)
+		return ptr, nil
+	}
+	return rv, nil
+}
+
+// makeFuncWrapper wraps a Lisp function as a Go function matching targetType.
+func makeFuncWrapper(fn types.Value, targetType reflect.Type) (reflect.Value, error) {
+	if eval.FuncCaller == nil {
+		return reflect.Value{}, fmt.Errorf("function callback not supported (FuncCaller not set)")
+	}
+
+	caller := eval.FuncCaller
+	wrapped := reflect.MakeFunc(targetType, func(goArgs []reflect.Value) []reflect.Value {
+		// Convert Go args to Lisp values
+		lispArgs := make([]types.Value, len(goArgs))
+		for i, a := range goArgs {
+			lispArgs[i] = GoToLisp(a)
+		}
+
+		// Call the Lisp function
+		result, err := caller(fn, lispArgs)
+
+		numOut := targetType.NumOut()
+		if numOut == 0 {
+			return nil
+		}
+
+		outs := make([]reflect.Value, numOut)
+		// Initialize with zero values
+		for i := range outs {
+			outs[i] = reflect.Zero(targetType.Out(i))
+		}
+
+		if err != nil {
+			// If last return type is error, set it
+			if numOut > 0 && targetType.Out(numOut-1).Implements(errorType) {
+				outs[numOut-1] = reflect.ValueOf(err)
+			}
+			return outs
+		}
+
+		if result != nil && numOut > 0 {
+			hasError := targetType.Out(numOut - 1).Implements(errorType)
+			valueOuts := numOut
+			if hasError {
+				valueOuts--
+			}
+			if valueOuts == 1 {
+				v, convErr := LispToGo(result, targetType.Out(0))
+				if convErr == nil {
+					outs[0] = v
+				}
+			}
+		}
+
+		return outs
+	})
+
+	return wrapped, nil
+}
+
 // GoToLisp converts a Go reflect.Value back to a Lisp Value.
 func GoToLisp(v reflect.Value) types.Value {
 	if !v.IsValid() {
 		return types.NIL
 	}
 
-	// Handle pointer/interface indirection
-	for v.Kind() == reflect.Ptr || v.Kind() == reflect.Interface {
-		if v.IsNil() {
-			return types.NIL
-		}
-		v = v.Elem()
+	// Check for nil pointers/interfaces before dereferencing
+	if (v.Kind() == reflect.Ptr || v.Kind() == reflect.Interface) && v.IsNil() {
+		return types.NIL
 	}
 
-	switch v.Kind() {
+	// Dereference to determine the underlying kind, but preserve original
+	// for struct/func/chan types where pointer identity matters
+	original := v
+	deref := v
+	for deref.Kind() == reflect.Ptr || deref.Kind() == reflect.Interface {
+		if deref.IsNil() {
+			return types.NIL
+		}
+		deref = deref.Elem()
+	}
+
+	switch deref.Kind() {
 	case reflect.Bool:
-		if v.Bool() {
+		if deref.Bool() {
 			return types.TRUE
 		}
 		return types.FALSE
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		return types.Int{Val: v.Int()}
+		return types.Int{Val: deref.Int()}
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		return types.Int{Val: int64(v.Uint())}
+		return types.Int{Val: int64(deref.Uint())}
 	case reflect.Float32, reflect.Float64:
-		return types.Float{Val: v.Float()}
+		return types.Float{Val: deref.Float()}
 	case reflect.String:
-		return types.String{Val: v.String()}
+		return types.String{Val: deref.String()}
 	case reflect.Slice:
-		if v.Type().Elem().Kind() == reflect.Uint8 {
+		if deref.Type().Elem().Kind() == reflect.Uint8 {
 			// []byte -> string
-			return types.String{Val: string(v.Bytes())}
+			return types.String{Val: string(deref.Bytes())}
 		}
-		items := make([]types.Value, v.Len())
-		for i := 0; i < v.Len(); i++ {
-			items[i] = GoToLisp(v.Index(i))
+		items := make([]types.Value, deref.Len())
+		for i := 0; i < deref.Len(); i++ {
+			items[i] = GoToLisp(deref.Index(i))
 		}
 		return types.NewVector(items...)
 	case reflect.Array:
-		items := make([]types.Value, v.Len())
-		for i := 0; i < v.Len(); i++ {
-			items[i] = GoToLisp(v.Index(i))
+		items := make([]types.Value, deref.Len())
+		for i := 0; i < deref.Len(); i++ {
+			items[i] = GoToLisp(deref.Index(i))
 		}
 		return types.NewVector(items...)
 	case reflect.Map:
+		// Named map types with methods (like http.Header) should be kept as
+		// GoValue so method calls (.Set, .Get, etc.) work on them.
+		if deref.Type().NumMethod() > 0 {
+			if deref.CanInterface() {
+				return types.NewGoValue(deref.Interface())
+			}
+		}
 		hm := types.NewHashMap()
-		iter := v.MapRange()
+		iter := deref.MapRange()
 		for iter.Next() {
 			k := GoToLisp(iter.Key())
 			val := GoToLisp(iter.Value())
@@ -210,11 +371,19 @@ func GoToLisp(v reflect.Value) types.Value {
 		}
 		return hm
 	default:
-		// Wrap as GoValue for structs, funcs, chans, etc.
-		if v.CanInterface() {
-			return types.NewGoValue(v.Interface())
+		// Preserve pointer for structs, funcs, chans, etc.
+		// Unwrap interfaces but keep pointers so method calls work on the original.
+		orig := original
+		for orig.Kind() == reflect.Interface {
+			if orig.IsNil() {
+				return types.NIL
+			}
+			orig = orig.Elem()
 		}
-		return types.NewGoValue(v)
+		if orig.CanInterface() {
+			return types.NewGoValue(orig.Interface())
+		}
+		return types.NewGoValue(deref)
 	}
 }
 
@@ -267,6 +436,7 @@ func CallFunction(fn reflect.Value, args []types.Value) (types.Value, error) {
 }
 
 // CallMethod calls a method on a Go value via reflection.
+// Falls back to field access if no method is found and no args are given.
 func CallMethod(methodName string, obj types.Value, args []types.Value) (types.Value, error) {
 	goVal, ok := obj.(*types.GoValue)
 	if !ok {
@@ -274,24 +444,43 @@ func CallMethod(methodName string, obj types.Value, args []types.Value) (types.V
 	}
 
 	rv := goVal.RVal
-	// Try on value first, then on pointer
-	method := reflect.ValueOf(goVal.Val).MethodByName(methodName)
+
+	// Try method on value first, then on pointer
+	method := rv.MethodByName(methodName)
 	if !method.IsValid() {
-		// Try pointer
-		if rv.Kind() != reflect.Ptr {
+		if rv.Kind() == reflect.Ptr {
+			// Already a pointer, try on the elem
+			method = rv.Elem().MethodByName(methodName)
+		} else {
+			// Try creating a pointer
 			ptr := reflect.New(rv.Type())
 			ptr.Elem().Set(rv)
 			method = ptr.MethodByName(methodName)
-		} else {
-			method = rv.MethodByName(methodName)
 		}
 	}
 
-	if !method.IsValid() {
-		return nil, fmt.Errorf("method '%s' not found on %T", methodName, goVal.Val)
+	if method.IsValid() {
+		return CallFunction(method, args)
 	}
 
-	return CallFunction(method, args)
+	// Fall back to struct field access (only when no args)
+	if len(args) == 0 {
+		sv := rv
+		for sv.Kind() == reflect.Ptr {
+			if sv.IsNil() {
+				return types.NIL, nil
+			}
+			sv = sv.Elem()
+		}
+		if sv.Kind() == reflect.Struct {
+			field := sv.FieldByName(methodName)
+			if field.IsValid() {
+				return GoToLisp(field), nil
+			}
+		}
+	}
+
+	return nil, fmt.Errorf("method or field '%s' not found on %T", methodName, goVal.Val)
 }
 
 func processResults(results []reflect.Value) (types.Value, error) {
@@ -302,7 +491,7 @@ func processResults(results []reflect.Value) (types.Value, error) {
 	// Check Go's (value, error) pattern
 	if len(results) == 2 {
 		errVal := results[1]
-		if errVal.Type().Implements(reflect.TypeOf((*error)(nil)).Elem()) {
+		if errVal.Type().Implements(errorType) {
 			if !errVal.IsNil() {
 				return nil, errVal.Interface().(error)
 			}

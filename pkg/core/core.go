@@ -2,7 +2,10 @@ package core
 
 import (
 	"fmt"
+	"io"
+	"os"
 	"strings"
+	"time"
 
 	"lispgo/pkg/env"
 	"lispgo/pkg/eval"
@@ -10,8 +13,14 @@ import (
 	"lispgo/pkg/types"
 )
 
+// PrintWriter is the output destination for println/prn.
+// Defaults to stdout but can be redirected (e.g. to stderr when running as MCP server).
+var PrintWriter io.Writer = os.Stdout
+
 // LoadCore registers all built-in functions into the given environment.
 func LoadCore(e *env.Env) {
+	// Wire up FuncCaller so interop can call Lisp functions as Go callbacks
+	eval.FuncCaller = callFn
 	// Arithmetic
 	e.Set("+", makeArith("+"))
 	e.Set("-", makeArith("-"))
@@ -94,6 +103,24 @@ func LoadCore(e *env.Env) {
 	e.Set("range", &types.Func{Name: "range", Fn: fnRange})
 	e.Set("into", &types.Func{Name: "into", Fn: fnInto})
 	e.Set("seq", &types.Func{Name: "seq", Fn: fnSeq})
+
+	// Concurrency
+	e.Set("go", &types.Func{Name: "go", Fn: func(args []types.Value) (types.Value, error) {
+		if len(args) != 1 {
+			return nil, fmt.Errorf("go requires 1 argument (a function)")
+		}
+		fn := args[0]
+		go func() {
+			defer func() {
+				if r := recover(); r != nil {
+					fmt.Fprintf(os.Stderr, "goroutine panic: %v\n", r)
+				}
+			}()
+			callFn(fn, nil)
+		}()
+		return types.NIL, nil
+	}})
+	e.Set("sleep", &types.Func{Name: "sleep", Fn: fnSleep})
 }
 
 // --- Arithmetic ---
@@ -636,7 +663,7 @@ func fnPrintln(args []types.Value) (types.Value, error) {
 			parts[i] = v.String()
 		}
 	}
-	fmt.Println(strings.Join(parts, " "))
+	fmt.Fprintln(PrintWriter, strings.Join(parts, " "))
 	return types.NIL, nil
 }
 
@@ -645,7 +672,7 @@ func fnPrn(args []types.Value) (types.Value, error) {
 	for i, a := range args {
 		parts[i] = a.String()
 	}
-	fmt.Println(strings.Join(parts, " "))
+	fmt.Fprintln(PrintWriter, strings.Join(parts, " "))
 	return types.NIL, nil
 }
 
@@ -949,6 +976,18 @@ func fnSeq(args []types.Value) (types.Value, error) {
 	default:
 		return nil, fmt.Errorf("seq: expected sequence, got %s", args[0].Type())
 	}
+}
+
+func fnSleep(args []types.Value) (types.Value, error) {
+	if len(args) != 1 {
+		return nil, fmt.Errorf("sleep requires 1 argument (milliseconds)")
+	}
+	ms, ok := types.ToInt64(args[0])
+	if !ok {
+		return nil, fmt.Errorf("sleep: expected number of milliseconds")
+	}
+	time.Sleep(time.Duration(ms) * time.Millisecond)
+	return types.NIL, nil
 }
 
 func boolVal(b bool) types.Value {

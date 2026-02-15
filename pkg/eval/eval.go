@@ -15,6 +15,14 @@ var InteropResolver func(name string) (types.Value, bool)
 // InteropMethodCaller handles (.Method obj args...) calls.
 var InteropMethodCaller func(methodName string, obj types.Value, args []types.Value) (types.Value, error)
 
+// InteropImporter loads a Go stdlib package by import path.
+// Set by the interop package at init time.
+var InteropImporter func(path string) error
+
+// FuncCaller calls a Lisp function (Func or LispFunc) with given args.
+// Set by the core package to allow interop to invoke Lisp callbacks.
+var FuncCaller func(fn types.Value, args []types.Value) (types.Value, error)
+
 // Eval evaluates a Value in an environment.
 func Eval(ast types.Value, e *env.Env) (types.Value, error) {
 	for {
@@ -99,6 +107,8 @@ func evalList(list *types.List, e *env.Env, tcoAST *types.Value) (types.Value, e
 			return evalLoop(list, e)
 		case "throw":
 			return evalThrow(list, e)
+		case "import":
+			return evalImport(list, e)
 		case "float":
 			return evalFloat(list, e)
 		case "int":
@@ -565,6 +575,26 @@ func evalLoop(list *types.List, e *env.Env) (types.Value, error) {
 
 		return result, nil
 	}
+}
+
+func evalImport(list *types.List, e *env.Env) (types.Value, error) {
+	if InteropImporter == nil {
+		return nil, fmt.Errorf("import: interop not available")
+	}
+	for i := 1; i < list.Count(); i++ {
+		arg, err := Eval(list.Nth(i), e)
+		if err != nil {
+			return nil, err
+		}
+		s, ok := arg.(types.String)
+		if !ok {
+			return nil, fmt.Errorf("import: arguments must be strings, got %s", arg.Type())
+		}
+		if err := InteropImporter(s.Val); err != nil {
+			return nil, fmt.Errorf("import: %v", err)
+		}
+	}
+	return types.NIL, nil
 }
 
 func evalFloat(list *types.List, e *env.Env) (types.Value, error) {
